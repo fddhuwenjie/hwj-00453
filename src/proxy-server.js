@@ -21,7 +21,18 @@ class ProxyServer {
     this.db = new ProxyDatabase(`${this.dataDir}/proxy.db`);
     this.rules = this.rulesPath ? new RuleEngine(this.rulesPath) : null;
     this.certManager = this.mitm ? new CertificateManager(`${this.dataDir}/certs`) : null;
-    this.rateLimiter = new RateLimiter(options.rateLimit || {});
+
+    const initialRateLimit = options.rateLimit || (this.rules ? this.rules.rateLimit : {}) || {};
+    this.rateLimiter = new RateLimiter(initialRateLimit);
+
+    if (this.rules) {
+      this.rules.onChange((rules, rateLimit) => {
+        if (rateLimit && rateLimit.domains) {
+          this.rateLimiter.loadConfig(rateLimit);
+          console.log(`[Proxy] Rate limit config reloaded: ${Object.keys(rateLimit.domains).length} domains`);
+        }
+      });
+    }
 
     this.server = http.createServer();
     this.mitmServers = new Map();
@@ -71,7 +82,15 @@ class ProxyServer {
 
     if (matchingRule) {
       const action = matchingRule.action || matchingRule.type;
-      console.log(`[${requestId}] Rule matched: ${action} -> ${fullUrl}`);
+      console.log(`[${requestId}] Rule matched: [${action}] ${matchingRule.name || 'unnamed'} -> ${fullUrl}`);
+    } else if (this.rules) {
+      console.log(`[${requestId}] No rule matched, forwarding: ${method} ${fullUrl}`);
+    } else {
+      console.log(`[${requestId}] No rules configured, forwarding: ${method} ${fullUrl}`);
+    }
+
+    if (matchingRule) {
+      const action = matchingRule.action || matchingRule.type;
 
       if (action === 'block') {
         this.sendBlockedResponse(res);
@@ -213,7 +232,7 @@ class ProxyServer {
     proxyRes.pipe(bandwidthStream).pipe(clientRes);
   }
 
-  handleConnect(req, socket, head) {
+  async handleConnect(req, socket, head) {
     const startTime = Date.now();
     const requestId = Math.random().toString(36).slice(2, 10);
     const { hostname, port } = this.parseConnectTarget(req.url);
@@ -221,6 +240,65 @@ class ProxyServer {
     const domain = hostname;
 
     console.log(`[${requestId}] CONNECT ${hostname}:${port}`);
+
+    let matchingRule = null;
+    if (this.rules) {
+      matchingRule = this.rules.matchByDomain(hostname, 'CONNECT');
+      if (!matchingRule) {
+        const fakeUrl = `https://${hostname}:${port}/`;
+        matchingRule = this.rules.match(fakeUrl, 'CONNECT');
+      }
+    }
+
+    if (matchingRule) {
+      const action = matchingRule.action || matchingRule.type;
+      console.log(`[${requestId}] Rule matched for domain ${hostname}: ${action} (${matchingRule.name || 'unnamed'})`);
+
+      if (action === 'block') {
+        console.log(`[${requestId}] Blocking CONNECT to ${hostname}:${port}`);
+        if (!socket.destroyed) {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+          socket.end();
+        }
+        this.db.record({
+          timestamp: startTime,
+          method: 'CONNECT',
+          url: `${hostname}:${port}`,
+          statusCode: 403,
+          requestSize: 0,
+          responseSize: 0,
+          duration: Date.now() - startTime,
+          isHttps: 1,
+          isMitm: 0
+        });
+        return;
+      }
+
+      if (action === 'delay' && matchingRule.seconds) {
+        const delayMs = matchingRule.seconds * 1000;
+        console.log(`[${requestId}] Delaying CONNECT ${delayMs}ms to ${hostname}:${port}`);
+        await new Promise(r => setTimeout(r, delayMs));
+      }
+    }
+
+    await this.rateLimiter.applyLatency(domain);
+
+    if (this.rateLimiter.shouldDrop(domain)) {
+      console.log(`[${requestId}] Dropping CONNECT to ${hostname}:${port} (packet loss simulation)`);
+      if (!socket.destroyed) socket.destroy();
+      this.db.record({
+        timestamp: startTime,
+        method: 'CONNECT',
+        url: `${hostname}:${port}`,
+        statusCode: 0,
+        requestSize: 0,
+        responseSize: 0,
+        duration: Date.now() - startTime,
+        isHttps: 1,
+        isMitm: 0
+      });
+      return;
+    }
 
     if (this.mitm && this.certManager) {
       this.handleMitmConnect(requestId, req, socket, head, hostname, port, startTime);
@@ -231,10 +309,14 @@ class ProxyServer {
 
   handleTunnelConnect(requestId, req, socket, head, hostname, port, startTime, domain) {
     const targetSocket = net.connect(port, hostname, () => {
+      if (socket.destroyed) {
+        targetSocket.destroy();
+        return;
+      }
       socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
       
-      const clientToServer = new PassThrough();
-      const serverToClient = new PassThrough();
+      const clientToServer = this.rateLimiter.createBandwidthStream(domain);
+      const serverToClient = this.rateLimiter.createBandwidthStream(domain);
       
       let clientBytes = 0;
       let serverBytes = 0;
@@ -263,7 +345,7 @@ class ProxyServer {
 
       socket.on('end', cleanup);
       socket.on('error', (err) => { console.error(`[${requestId}] Socket error: ${err.message}`); cleanup(); });
-      targetSocket.on('error', (err) => { console.error(`[${requestId}] Target error: ${err.message}`); socket.end(); cleanup(); });
+      targetSocket.on('error', (err) => { console.error(`[${requestId}] Target error: ${err.message}`); if (!socket.destroyed) socket.end(); cleanup(); });
     });
 
     targetSocket.on('error', (err) => {
