@@ -1,0 +1,87 @@
+rules:
+  - name: Block advertisement domains
+    domain:
+      - "*.doubleclick.net"
+      - "*.googleadservices.com"
+      - "*.facebook.com"
+      - "ads.example.com"
+    action: block
+
+  - name: Block specific ad patterns
+    pattern:
+      - "http*://*/ads/**"
+      - "http*://*/advertisement/**"
+      - "http*://*/tracking/**"
+    action: block
+
+  - name: Mock API test endpoint
+    pattern: "http*://*/api/test"
+    method: GET
+    action: mock
+    status: 200
+    headers:
+      Content-Type: "application/json"
+      X-Custom-Header: "proxy-mock"
+    body:
+      success: true
+      message: "This is a mock response from the proxy"
+      data:
+        id: 123
+        name: "Test User"
+        email: "test@example.com"
+        timestamp: "2024-01-01T00:00:00Z"
+
+  - name: Mock API create user
+    pattern: "http*://*/api/users"
+    method: POST
+    action: mock
+    status: 201
+    headers:
+      Content-Type: "application/json"
+    body:
+      id: 1001
+      name: "Created User"
+      created: true
+
+  - name: Mock HTML page
+    pattern: "http*://*/mock/page.html"
+    action: mock
+    status: 200
+    headers:
+      Content-Type: "text/html; charset=utf-8"
+    body: |
+      <!DOCTYPE html>
+      <html>
+      <head><title>Mock Page</title></head>
+      <body>
+        <h1>This is a mocked HTML page</h1>
+        <p>Served from the proxy server</p>
+      </body>
+      </html>
+
+  - name: Redirect old API to new location
+    pattern: "http*://*/old-api/**"
+    action: redirect
+    target: "https://new-api.example.com/v2"
+
+  - name: Delay slow API responses
+    pattern: "http*://*/slow-api/**"
+    action: delay
+    seconds: 2
+
+  - name: Delay specific domain
+    domain: "slow.example.com"
+    action: delay
+    seconds: 3
+
+rate_limit:
+  domains:
+    "slow-network.example.com":
+      bandwidth: 102400
+      latency: 500
+      loss: 0.01
+    "*.test-slow.com":
+      bandwidth: 51200
+      latency: 1000
+    "flaky.example.com":
+      loss: 0.2

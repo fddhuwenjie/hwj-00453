@@ -1,0 +1,22 @@
+{
+  "name": "hwj-proxy",
+  "version": "1.0.0",
+  "description": "A powerful local HTTP/HTTPS proxy server with traffic recording, request interception, rate limiting and MITM capabilities",
+  "main": "proxy.js",
+  "scripts": {
+    "start": "node proxy.js start"
+  },
+  "bin": {
+    "hwj-proxy": "./proxy.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.3.0",
+    "chokidar": "^3.6.0",
+    "js-yaml": "^4.1.0",
+    "micromatch": "^4.0.8",
+    "node-forge": "^1.3.1"
+  },
+  "engines": {
+    "node": ">=16.0.0"
+  }
+}
