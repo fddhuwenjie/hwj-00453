@@ -24,6 +24,8 @@ class ProxyDatabase {
         request_size INTEGER DEFAULT 0,
         response_size INTEGER DEFAULT 0,
         duration INTEGER DEFAULT 0,
+        request_headers TEXT,
+        response_headers TEXT,
         request_body BLOB,
         response_body BLOB,
         is_https INTEGER DEFAULT 0,
@@ -32,14 +34,50 @@ class ProxyDatabase {
       CREATE INDEX IF NOT EXISTS idx_timestamp ON requests(timestamp);
       CREATE INDEX IF NOT EXISTS idx_domain ON requests(domain);
       CREATE INDEX IF NOT EXISTS idx_status ON requests(status_code);
+      CREATE INDEX IF NOT EXISTS idx_method ON requests(method);
+
+      CREATE TABLE IF NOT EXISTS assertions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at INTEGER NOT NULL,
+        pattern TEXT NOT NULL,
+        status_code INTEGER,
+        body_contains TEXT,
+        max_duration INTEGER,
+        enabled INTEGER DEFAULT 1
+      );
+
+      CREATE TABLE IF NOT EXISTS assertion_violations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        request_id INTEGER,
+        assertion_id INTEGER,
+        timestamp INTEGER NOT NULL,
+        url TEXT NOT NULL,
+        type TEXT NOT NULL,
+        expected TEXT,
+        actual TEXT,
+        FOREIGN KEY(request_id) REFERENCES requests(id),
+        FOREIGN KEY(assertion_id) REFERENCES assertions(id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_violation_time ON assertion_violations(timestamp);
     `);
 
     this.insertStmt = this.db.prepare(`
       INSERT INTO requests (
         timestamp, method, url, domain, status_code,
         request_size, response_size, duration,
+        request_headers, response_headers,
         request_body, response_body, is_https, is_mitm
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    this.insertAssertionStmt = this.db.prepare(`
+      INSERT INTO assertions (created_at, pattern, status_code, body_contains, max_duration, enabled)
+      VALUES (?, ?, ?, ?, ?, 1)
+    `);
+
+    this.insertViolationStmt = this.db.prepare(`
+      INSERT INTO assertion_violations (request_id, assertion_id, timestamp, url, type, expected, actual)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
     `);
   }
 
@@ -55,6 +93,8 @@ class ProxyDatabase {
       data.requestSize || 0,
       data.responseSize || 0,
       data.duration || 0,
+      data.requestHeaders ? JSON.stringify(data.requestHeaders) : null,
+      data.responseHeaders ? JSON.stringify(data.responseHeaders) : null,
       data.requestBody || null,
       data.responseBody || null,
       data.isHttps ? 1 : 0,
@@ -142,6 +182,111 @@ class ProxyDatabase {
       });
     }
     return result;
+  }
+
+  getById(id) {
+    const row = this.db.prepare('SELECT * FROM requests WHERE id = ?').get(id);
+    if (row) {
+      if (row.request_headers) row.request_headers = JSON.parse(row.request_headers);
+      if (row.response_headers) row.response_headers = JSON.parse(row.response_headers);
+    }
+    return row;
+  }
+
+  queryByUrl(url, limit = 100) {
+    const rows = this.db.prepare('SELECT * FROM requests WHERE url = ? ORDER BY timestamp DESC LIMIT ?').all(url, limit);
+    return rows.map(row => {
+      if (row.request_headers) row.request_headers = JSON.parse(row.request_headers);
+      if (row.response_headers) row.response_headers = JSON.parse(row.response_headers);
+      return row;
+    });
+  }
+
+  queryByDomain(domain, limit = 100) {
+    const rows = this.db.prepare('SELECT * FROM requests WHERE domain LIKE ? ORDER BY timestamp DESC LIMIT ?').all(`%${domain}%`, limit);
+    return rows.map(row => {
+      if (row.request_headers) row.request_headers = JSON.parse(row.request_headers);
+      if (row.response_headers) row.response_headers = JSON.parse(row.response_headers);
+      return row;
+    });
+  }
+
+  getRecentRequests(limit = 100) {
+    const rows = this.db.prepare('SELECT * FROM requests ORDER BY timestamp DESC LIMIT ?').all(limit);
+    return rows.map(row => {
+      if (row.request_headers) row.request_headers = JSON.parse(row.request_headers);
+      if (row.response_headers) row.response_headers = JSON.parse(row.response_headers);
+      return row;
+    });
+  }
+
+  getDomainStats() {
+    return this.db.prepare(`
+      SELECT domain, COUNT(*) as count 
+      FROM requests 
+      WHERE timestamp >= ? 
+      GROUP BY domain 
+      ORDER BY count DESC
+    `).all(Date.now() - 3600 * 1000);
+  }
+
+  getResponseTimeTrend(seconds = 300) {
+    const now = Date.now();
+    const startTime = now - seconds * 1000;
+    return this.db.prepare(`
+      SELECT 
+        CAST(timestamp / 5000 AS INTEGER) as bucket,
+        AVG(duration) as avg_duration,
+        COUNT(*) as count
+      FROM requests 
+      WHERE timestamp >= ? AND duration IS NOT NULL
+      GROUP BY bucket 
+      ORDER BY bucket DESC
+      LIMIT 60
+    `).all(startTime);
+  }
+
+  addAssertion(pattern, statusCode, bodyContains, maxDuration) {
+    return this.insertAssertionStmt.run(
+      Date.now(),
+      pattern,
+      statusCode || null,
+      bodyContains || null,
+      maxDuration || null
+    ).lastInsertRowid;
+  }
+
+  getAssertions(enabledOnly = true) {
+    if (enabledOnly) {
+      return this.db.prepare('SELECT * FROM assertions WHERE enabled = 1 ORDER BY created_at DESC').all();
+    }
+    return this.db.prepare('SELECT * FROM assertions ORDER BY created_at DESC').all();
+  }
+
+  deleteAssertion(id) {
+    return this.db.prepare('DELETE FROM assertions WHERE id = ?').run(id);
+  }
+
+  addViolation(requestId, assertionId, url, type, expected, actual) {
+    return this.insertViolationStmt.run(
+      requestId || null,
+      assertionId || null,
+      Date.now(),
+      url,
+      type,
+      expected,
+      actual
+    ).lastInsertRowid;
+  }
+
+  getViolations(limit = 100) {
+    return this.db.prepare(`
+      SELECT v.*, a.pattern 
+      FROM assertion_violations v 
+      LEFT JOIN assertions a ON v.assertion_id = a.id 
+      ORDER BY v.timestamp DESC 
+      LIMIT ?
+    `).all(limit);
   }
 
   close() {

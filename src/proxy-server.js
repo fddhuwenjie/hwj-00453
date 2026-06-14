@@ -73,6 +73,7 @@ class ProxyServer {
       method,
       url: fullUrl,
       requestSize,
+      requestHeaders: headers,
       requestBody: requestSize < 1024 * 1024 ? requestBody : null,
       isHttps,
       isMitm: isMitm ? 1 : 0
@@ -217,9 +218,13 @@ class ProxyServer {
       
       logData.statusCode = statusCode;
       logData.responseSize = responseSize;
+      logData.responseHeaders = responseHeaders;
       logData.responseBody = responseBody.length < 1024 * 1024 ? responseBody : null;
       logData.duration = duration;
+      
       this.db.record(logData);
+      
+      this.checkAssertions(logData, responseBody, requestId);
 
       console.log(`[${requestId}] ${statusCode} ${responseSize} bytes ${duration}ms ${isChunked ? '(chunked)' : ''}`);
     });
@@ -435,6 +440,76 @@ class ProxyServer {
       return parts.split(':')[0];
     } catch {
       return url;
+    }
+  }
+
+  checkAssertions(logData, responseBody, requestId) {
+    try {
+      const assertions = this.db.getAssertions();
+      if (!assertions || assertions.length === 0) return;
+
+      for (const assertion of assertions) {
+        if (!this.urlMatches(logData.url, assertion.pattern)) continue;
+
+        if (assertion.status_code !== null) {
+          if (logData.statusCode !== assertion.status_code) {
+            this.db.addViolation(
+              null,
+              assertion.id,
+              logData.url,
+              'status_code',
+              String(assertion.status_code),
+              String(logData.statusCode)
+            );
+            console.log(`[${requestId}] ⚠️  Assertion violated: expected status ${assertion.status_code}, got ${logData.statusCode}`);
+          }
+        }
+
+        if (assertion.body_contains !== null && responseBody) {
+          try {
+            const bodyStr = responseBody.toString('utf8');
+            if (!bodyStr.includes(assertion.body_contains)) {
+              this.db.addViolation(
+                null,
+                assertion.id,
+                logData.url,
+                'body_contains',
+                assertion.body_contains,
+                bodyStr.slice(0, 200)
+              );
+              console.log(`[${requestId}] ⚠️  Assertion violated: body does not contain "${assertion.body_contains}"`);
+            }
+          } catch (e) {}
+        }
+
+        if (assertion.max_duration !== null) {
+          if (logData.duration > assertion.max_duration) {
+            this.db.addViolation(
+              null,
+              assertion.id,
+              logData.url,
+              'max_duration',
+              `${assertion.max_duration}ms`,
+              `${logData.duration}ms`
+            );
+            console.log(`[${requestId}] ⚠️  Assertion violated: expected max duration ${assertion.max_duration}ms, got ${logData.duration}ms`);
+          }
+        }
+      }
+    } catch (err) {
+      console.error(`[${requestId}] Assertion check error: ${err.message}`);
+    }
+  }
+
+  urlMatches(url, pattern) {
+    try {
+      if (pattern.startsWith('*') || pattern.includes('*')) {
+        const regex = new RegExp('^' + pattern.replace(/\*/g, '.*') + '$');
+        return regex.test(url);
+      }
+      return url.includes(pattern);
+    } catch {
+      return url.includes(pattern);
     }
   }
 
